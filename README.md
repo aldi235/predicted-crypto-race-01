@@ -35,7 +35,12 @@ Resilience details: order ids are deterministic per sequence number and the
 bot checks the venue for an existing id before placing, a JSON state file
 records start equity / placed ids / exit phase, and a refused notional order
 falls back to a quantity order sized from the venue's listed minimum
-quantity — so killing and relaunching the bot never double-buys, and a
+quantity. The venue caps an order at 10% of the symbol's last-minute traded
+volume (HTTP 422 `volume_cap`, `details.max_qty`): on that refusal the bot
+retries at 90% of `max_qty` (never above plan, never below the venue
+minimum), other entry refusals stay pending and retry on later polls with
+backoff, and the flatten sells in capped chunks across volume windows — so
+killing and relaunching the bot never double-buys, and a
 restart after the flatten time still exits to cash. A starting-equity sanity
 check (within 20% of $100,000) refuses to trade the wrong account.
 

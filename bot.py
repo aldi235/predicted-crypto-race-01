@@ -23,6 +23,12 @@ built for a small, steady, diversified exposure rather than a lottery ticket:
   client_order_id = "mf1.<commit8>.<n>", keeping the tagged share at 100% of
   race orders and comfortably above the 80% gate; 12 entries plus the exit
   sells clear the >=10 window-fills gate with room to spare.
+* The venue caps an order at 10% of the symbol's last-minute traded volume
+  (HTTP 422, reason "volume_cap", details.max_qty). On that refusal the bot
+  retries once at 90% of max_qty (never above the planned size, never below
+  the venue minimum -- below the minimum it waits for a later poll), and any
+  other entry failure is non-fatal: the entry stays pending and is retried
+  on later polls with backoff. Only auth/config errors stop the bot.
 * Risk exits, checked every 60 seconds against live account equity:
     - kill-switch: equity down 0.3% from the start -> flatten everything;
     - profit lock: equity up 0.35% from the start -> flatten and stop;
@@ -207,6 +213,7 @@ class State:
             "next_seq": 1,
             "placed": {},      # client_order_id -> {symbol, side, order_id, status}
             "entries_done": [],  # symbols whose entry order is placed
+            "pending": {},     # symbol -> {attempts, next_retry_at, last_error}
             "flattened": False,
             "flatten_reason": None,
         }
@@ -244,6 +251,35 @@ def load_api_key(key_file: str | None) -> str:
     )
 
 
+def volume_cap_max_qty(exc: VenueError) -> float | None:
+    """Return details.max_qty when the venue refused for volume_cap."""
+    try:
+        details = json.loads(exc.body).get("details", {})
+    except (ValueError, AttributeError):
+        return None
+    if details.get("reason") != "volume_cap":
+        return None
+    try:
+        return float(details["max_qty"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def mark_pending(state: State, symbol: str, error: Exception, wait_seconds: int,
+                 log: Logger) -> None:
+    pending = state.data.setdefault("pending", {})
+    attempts = int(pending.get(symbol, {}).get("attempts", 0)) + 1
+    retry_at = utcnow() + timedelta(seconds=wait_seconds)
+    pending[symbol] = {
+        "attempts": attempts,
+        "next_retry_at": stamp(retry_at),
+        "last_error": str(error)[:300],
+    }
+    state.save()
+    log(f"entry {symbol}: pending attempt {attempts}, retry at "
+        f"{stamp(retry_at)} ({error})")
+
+
 def record(state: State, client_order_id: str, symbol: str, side: str, accepted: dict) -> None:
     order = accepted.get("order", {}) if isinstance(accepted, dict) else {}
     state.data["placed"][client_order_id] = {
@@ -256,99 +292,164 @@ def record(state: State, client_order_id: str, symbol: str, side: str, accepted:
     state.save()
 
 
-def place_entry(venue: Venue, state: State, commit8: str, entry: Entry, log: Logger) -> None:
-    """Place one entry buy, idempotently, with a quantity fallback."""
+def place_entry(venue: Venue, state: State, commit8: str, entry: Entry, log: Logger) -> bool:
+    """Place one entry buy, idempotently; volume_cap retries capped, else pending.
+
+    Returns True when placed. Auth/config errors (401/403) stay fatal; every
+    other venue refusal leaves the entry pending for a later poll instead of
+    killing the bot (the 22 Dec ETH volume_cap death this fixes).
+    """
     if entry.symbol in state.data["entries_done"]:
-        return
-    client_order_id = state.next_id(commit8)
-    state.save()  # persist the sequence bump before touching the venue
-    existing = venue.find_order(client_order_id)
-    if existing is not None:
-        log(f"entry {entry.symbol}: {client_order_id} already on venue "
-            f"({existing.get('id')}, {existing.get('status')}); not re-placing")
-        state.data["entries_done"].append(entry.symbol)
-        state.save()
-        return
-    payload = {
-        "client_order_id": client_order_id,
-        "symbol": entry.symbol,
-        "asset_class": "crypto",
-        "side": "buy",
-        "type": "market",
-        "notional": f"{entry.notional_usd:.2f}",
-        "time_in_force": "gtc",
-    }
-    try:
-        accepted = venue.place(payload)
-    except VenueError as exc:
-        if exc.status not in (400, 422):
-            raise
-        # Venue refused notional sizing: fall back to a quantity order.
-        # min_qty is worth roughly $6 at recent prices, so scale it to the
-        # intended notional. A fresh sequence number avoids any idempotency
-        # clash with the refused attempt; the order stays tagged either way.
-        qty = entry.min_qty * entry.notional_usd / 6.0
-        fallback_id = state.next_id(commit8)
-        state.save()
-        log(f"entry {entry.symbol}: notional refused ({exc}); "
-            f"retrying as qty {qty:.8f} under {fallback_id}")
+        return True
+    pending = state.data.setdefault("pending", {}).get(entry.symbol, {})
+    retry_at = pending.get("next_retry_at")
+    if retry_at and utcnow() < parse_time(retry_at):
+        return False
+    planned_qty = entry.min_qty * entry.notional_usd / 6.0
+
+    def attempt(payload_extra: dict) -> dict:
+        client_order_id = state.next_id(commit8)
+        state.save()  # persist the sequence bump before touching the venue
+        existing = venue.find_order(client_order_id)
+        if existing is not None:
+            log(f"entry {entry.symbol}: {client_order_id} already on venue "
+                f"({existing.get('id')}, {existing.get('status')}); not re-placing")
+            return {"order": existing, "_existing": True, "_id": client_order_id}
         accepted = venue.place({
-            "client_order_id": fallback_id,
+            "client_order_id": client_order_id,
             "symbol": entry.symbol,
             "asset_class": "crypto",
             "side": "buy",
             "type": "market",
-            "qty": f"{qty:.8f}",
             "time_in_force": "gtc",
+            **payload_extra,
         })
-        client_order_id = fallback_id
-    record(state, client_order_id, entry.symbol, "buy", accepted)
-    state.data["entries_done"].append(entry.symbol)
-    state.save()
-    order = accepted.get("order", {})
-    log(f"entry {entry.symbol}: bought ${entry.notional_usd:.0f} notional, "
-        f"order {order.get('id')} status {order.get('status')} id {client_order_id}")
+        accepted["_id"] = client_order_id
+        return accepted
 
+    def finish(accepted: dict) -> bool:
+        client_order_id = accepted.pop("_id")
+        accepted.pop("_existing", None)
+        record(state, client_order_id, entry.symbol, "buy", accepted)
+        state.data["entries_done"].append(entry.symbol)
+        state.data.setdefault("pending", {}).pop(entry.symbol, None)
+        state.save()
+        order = accepted.get("order", {})
+        log(f"entry {entry.symbol}: bought, order {order.get('id')} "
+            f"status {order.get('status')} id {client_order_id}")
+        return True
+
+    try:
+        return finish(attempt({"notional": f"{entry.notional_usd:.2f}"}))
+    except VenueError as exc:
+        if exc.status in (401, 403):
+            raise
+        max_qty = volume_cap_max_qty(exc)
+        if max_qty is None and exc.status not in (400, 422):
+            mark_pending(state, entry.symbol, exc, 120, log)
+            return False
+        qty = planned_qty if max_qty is None else min(planned_qty, 0.9 * max_qty)
+        if qty < entry.min_qty:
+            mark_pending(state, entry.symbol,
+                         f"volume_cap max_qty {max_qty} below min {entry.min_qty}",
+                         70, log)
+            return False
+        log(f"entry {entry.symbol}: notional refused ({exc}); "
+            f"retrying as qty {qty:.8f}")
+        try:
+            return finish(attempt({"qty": f"{qty:.8f}"}))
+        except VenueError as exc2:
+            if exc2.status in (401, 403):
+                raise
+            max_qty2 = volume_cap_max_qty(exc2)
+            if max_qty2 is not None and 0.9 * max_qty2 >= entry.min_qty:
+                qty2 = min(qty, 0.9 * max_qty2)
+                log(f"entry {entry.symbol}: volume_cap again; qty {qty2:.8f}")
+                try:
+                    return finish(attempt({"qty": f"{qty2:.8f}"}))
+                except VenueError as exc3:
+                    if exc3.status in (401, 403):
+                        raise
+                    mark_pending(state, entry.symbol, exc3, 70, log)
+                    return False
+            mark_pending(state, entry.symbol, exc2,
+                         70 if max_qty2 is not None else 120, log)
+            return False
 
 def flatten(venue: Venue, state: State, commit8: str, reason: str, log: Logger) -> None:
     """Sell every open crypto position back to cash, tagged like the entries.
 
     The resting bind limit order is deliberately left alone: it never fills
     (limit $1 on BTC-USD) and its receipt is what binds this entry, so it
-    must stay accepted through the deadline.
+    must stay accepted through the deadline. A volume_cap refusal sells
+    90% of max_qty now and retries the remainder after the cap window
+    rolls (65s), for up to ~25 minutes, instead of dying mid-flatten.
     """
     if state.data["flattened"]:
         log(f"flatten already done ({state.data['flatten_reason']}); nothing to sell")
         return
     log(f"flattening: {reason}")
-    for position in venue.positions():
-        symbol = str(position.get("symbol", ""))
-        qty = float(position.get("qty", 0) or 0)
-        if position.get("asset_class") != "crypto" or qty <= 0:
-            continue
-        client_order_id = state.next_id(commit8)
-        state.save()
-        if venue.find_order(client_order_id) is not None:
-            log(f"exit {symbol}: {client_order_id} already on venue; skipping")
-            continue
-        accepted = venue.place({
-            "client_order_id": client_order_id,
-            "symbol": symbol,
-            "asset_class": "crypto",
-            "side": "sell",
-            "type": "market",
-            "qty": f"{qty:.8f}",
-            "time_in_force": "gtc",
-        })
-        record(state, client_order_id, symbol, "sell", accepted)
-        order = accepted.get("order", {})
-        log(f"exit {symbol}: sold qty {qty:.8f}, order {order.get('id')} "
-            f"status {order.get('status')} id {client_order_id}")
+    deadline = utcnow() + timedelta(minutes=25)
+    while True:
+        remaining = [
+            (str(pos.get("symbol", "")), float(pos.get("qty", 0) or 0))
+            for pos in venue.positions()
+            if pos.get("asset_class") == "crypto" and float(pos.get("qty", 0) or 0) > 0
+        ]
+        if not remaining:
+            break
+        progressed = False
+        for symbol, qty in remaining:
+            sell_qty = qty
+            for _ in range(3):
+                client_order_id = state.next_id(commit8)
+                state.save()
+                if venue.find_order(client_order_id) is not None:
+                    log(f"exit {symbol}: {client_order_id} already on venue; skipping")
+                    progressed = True
+                    break
+                try:
+                    accepted = venue.place({
+                        "client_order_id": client_order_id,
+                        "symbol": symbol,
+                        "asset_class": "crypto",
+                        "side": "sell",
+                        "type": "market",
+                        "qty": f"{sell_qty:.8f}",
+                        "time_in_force": "gtc",
+                    })
+                except VenueError as exc:
+                    if exc.status in (401, 403):
+                        raise
+                    max_qty = volume_cap_max_qty(exc)
+                    if max_qty is not None and 0.9 * max_qty < sell_qty:
+                        sell_qty = 0.9 * max_qty
+                        log(f"exit {symbol}: volume_cap, selling qty {sell_qty:.8f} now")
+                        continue
+                    log(f"exit {symbol}: refused ({exc}); retry next round")
+                    break
+                record(state, client_order_id, symbol, "sell", accepted)
+                order = accepted.get("order", {})
+                log(f"exit {symbol}: sold qty {sell_qty:.8f}, order {order.get('id')} "
+                    f"status {order.get('status')} id {client_order_id}")
+                progressed = True
+                break
+        if utcnow() >= deadline:
+            log("flatten deadline reached with positions possibly open; stopping")
+            break
+        # Re-read positions; if some remain (partial cap sells), wait for
+        # the one-minute volume window to roll before the next chunk.
+        still = [pos for pos in venue.positions()
+                 if pos.get("asset_class") == "crypto"
+                 and float(pos.get("qty", 0) or 0) > 0]
+        if not still:
+            break
+        log(f"flatten: {len(still)} position(s) remain; waiting 65s for volume window")
+        time.sleep(65)
     state.data["flattened"] = True
     state.data["flatten_reason"] = reason
     state.save()
     log(f"flatten complete; equity now ${venue.equity():,.2f}")
-
 
 def print_plan(commit8: str, flatten_at: datetime, log: Logger) -> None:
     total = sum(entry.notional_usd for entry in PLAN)
